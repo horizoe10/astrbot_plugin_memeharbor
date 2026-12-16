@@ -3,9 +3,11 @@ import * as api from './api.js';
 import { Icon, refreshShared } from './components.js';
 import { Detail, changed, undo } from './detail.js';
 import { fail, go, set, state, toast, useStore } from './store.js';
+import { Checkup } from './views/checkup.js';
 import { Home } from './views/home.js';
 import { Insights } from './views/insights.js';
 import { Library } from './views/library.js';
+import { Packs } from './views/packs.js';
 import { Similar } from './views/similar.js';
 import { TagsPage } from './views/tags.js';
 import { Triage } from './views/triage.js';
@@ -15,8 +17,10 @@ const PAGES = {
   triage: { title: '整理', icon: 'triage', view: Triage, count: 'inbox' },
   library: { title: '图库', icon: 'grid', view: Library },
   tags: { title: '标签', icon: 'tag', view: TagsPage },
+  packs: { title: '图包', icon: 'pack', view: Packs },
   insights: { title: '洞察', icon: 'chart', view: Insights },
   similar: { title: '相似图片', icon: 'copy', view: Similar, count: 'similar' },
+  checkup: { title: '体检', icon: 'pulse', view: Checkup },
 };
 
 function parseRoute() {
@@ -48,6 +52,15 @@ async function importFiles(entries) {
   toast('导入完成：新增 ' + totals.added + ' 张，已存在 ' + totals.duplicates + ' 张' + (totals.skipped ? '，跳过 ' + totals.skipped + ' 个非图片文件' : '') + (totals.failed ? '，失败 ' + totals.failed + ' 项：' + errors.join('；') : '') + (totals.added ? '。新图在「整理」里' : ''), totals.failed ? 'error' : 'ok');
   changed([]); refreshShared().catch(() => {}); startAnalysis();
 }
+/* Pasted or dragged-in web addresses: the server downloads the picture. */
+async function collectUrl(url) {
+  try {
+    const result = await api.post('collect_url', { url });
+    toast(result.message + '，新图在「整理」里');
+    changed([]); refreshShared().catch(() => {});
+  } catch (error) { fail(error); }
+}
+const WEB_ADDRESS = /^https?:\/\/\S+$/i;
 async function readEntry(entry, prefix = '') {
   if (entry.isFile) return new Promise((resolve) => entry.file((file) => resolve([{ file, path: prefix + file.name }]), () => resolve([])));
   if (!entry.isDirectory) return [];
@@ -82,6 +95,8 @@ function commands(text) {
     { label: '查看待整理的图', run: () => go('library', { view: 'inbox' }) },
     { label: '打开回收站', run: () => go('library', { view: 'trash' }) },
     { label: '管理标签', run: () => go('tags') },
+    { label: '管理图包', run: () => go('packs') },
+    { label: '图库体检：找出没人用、太糊、太大的图', run: () => go('checkup') },
     { label: '群聊洞察：大家在搜什么', run: () => go('insights') },
     { label: '查找相似图片', run: () => go('similar') },
     { label: '导入图片 / ZIP', run: () => window.dispatchEvent(new CustomEvent('mh:import', { detail: 'files' })) },
@@ -176,23 +191,44 @@ function App() {
     window.addEventListener('mh:import', onImport);
     let depth = 0;
     const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-    const enter = (e) => { if (hasFiles(e)) { depth += 1; setDrop(true); } };
+    const hasLink = (e) => [...(e.dataTransfer?.types || [])].includes('text/uri-list');
+    const enter = (e) => { if (hasFiles(e) || hasLink(e)) { depth += 1; setDrop(true); } };
     const leave = () => { depth = Math.max(0, depth - 1); if (!depth) setDrop(false); };
-    const over = (e) => { if (hasFiles(e)) e.preventDefault(); };
+    const over = (e) => { if (hasFiles(e) || hasLink(e)) e.preventDefault(); };
     const dropped = (e) => {
+      if (!hasFiles(e) && hasLink(e)) {
+        // A picture dragged from another web page arrives as its address.
+        e.preventDefault(); depth = 0; setDrop(false);
+        const url = e.dataTransfer.getData('text/uri-list').split('\n').map((l) => l.trim()).find((l) => WEB_ADDRESS.test(l));
+        if (url) collectUrl(url); else toast('没有读到图片地址', 'error');
+        return;
+      }
       if (!hasFiles(e)) return;
       e.preventDefault(); depth = 0; setDrop(false);
       const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
       (entries.length ? Promise.all(entries.map((x) => readEntry(x))).then((l) => l.flat()) : Promise.resolve([...e.dataTransfer.files].map((file) => ({ file, path: file.name })))).then(importFiles).catch(fail);
     };
     window.addEventListener('dragenter', enter); window.addEventListener('dragleave', leave); window.addEventListener('dragover', over); window.addEventListener('drop', dropped);
-    return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('keydown', onKey); window.removeEventListener('mh:import', onImport); };
+    const pasted = (e) => {
+      if (e.target.closest?.('input,textarea,[contenteditable=true]')) return;
+      const images = [...(e.clipboardData?.files || [])].filter((file) => file.type.startsWith('image/'));
+      const textValue = (e.clipboardData?.getData('text') || '').trim();
+      if (images.length) {
+        e.preventDefault();
+        importFiles(images.map((file, i) => ({ file, path: file.name || '粘贴的图片 ' + (i + 1) + '.png' }))).catch(fail);
+      } else if (WEB_ADDRESS.test(textValue)) {
+        e.preventDefault();
+        collectUrl(textValue);
+      }
+    };
+    window.addEventListener('paste', pasted);
+    return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('keydown', onKey); window.removeEventListener('mh:import', onImport); window.removeEventListener('paste', pasted); };
   }, []);
   const Page = PAGES[route.page].view;
   const badge = (key) => (key === 'inbox' ? counts.inbox : key === 'similar' ? similar : null);
   return html`<div class="shell">
     <nav class="rail" aria-label="导航">
-      <div class="brand"><img class="mark" src="./logo.png" alt="" width="38" height="38" /><span><strong>表情港湾</strong><small>MemeHarbor 2.0</small></span></div>
+      <div class="brand"><img class="mark" src="./logo.png" alt="" width="38" height="38" /><span><strong>表情港湾</strong><small>MemeHarbor 2.2</small></span></div>
       ${Object.entries(PAGES).map(([key, p]) => html`<a key=${key} href=${'#/' + key} title=${p.title} class=${'nav' + (route.page === key ? ' on' : '')} aria-current=${route.page === key ? 'page' : undefined}>
         <${Icon} name=${p.icon} /><span>${p.title}</span>${badge(p.count) ? html`<b>${badge(p.count)}</b>` : null}</a>`)}
       <span class="grow"></span>
@@ -205,7 +241,7 @@ function App() {
     <main class="content"><${Page} key=${route.page} /></main>
     <${Detail} />
     <${Palette} /><${Confirm} /><${Toast} /><${ImportStatus} />
-    ${drop ? html`<div class="drop"><div>松开鼠标即可导入图片、ZIP 或整个文件夹</div></div>` : null}
+    ${drop ? html`<div class="drop"><div>松开鼠标即可导入图片、ZIP、图包或整个文件夹</div></div>` : null}
     <input ref=${files} type="file" hidden multiple accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,.zip"
       onChange=${(e) => { const list = [...e.currentTarget.files].map((file) => ({ file, path: file.name })); e.currentTarget.value = ''; importFiles(list).catch(fail); }} />
     <input ref=${folder} type="file" hidden multiple webkitdirectory

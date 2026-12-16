@@ -6,6 +6,7 @@ export const state = {
   route: { page: 'home', params: new URLSearchParams() },
   counts: { all: 0, inbox: 0, trash: 0, review: 0 },
   tags: [], aliases: {}, inboxTags: ['待整理', '临时'],
+  dimensions: {}, dimensionNames: [], counters: {}, packs: [],
   aiEnabled: false, scopeMode: 'shared',
   analysis: 0, similar: null,
   toast: null, detail: null, detailList: [], palette: false, confirm: null, importing: null,

@@ -21,6 +21,8 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .curation import CurationMixin
+
 EXTENSIONS = {
     "JPEG": ".jpg",
     "PNG": ".png",
@@ -32,7 +34,7 @@ MAX_PIXELS = 40_000_000
 INBOX_TAGS = ("待整理", "临时")
 SORTS = ("new", "old", "sent", "inbox", "best")
 # Fields an undoable operation may change; undo restores only what it changed.
-SNAPSHOT_FIELDS = ("tags", "deleted", "caption", "ocr", "sent", "review")
+SNAPSHOT_FIELDS = ("tags", "deleted", "caption", "ocr", "sent", "review", "shared")
 # 256-bit dHash per frame. Calibrated on a real sticker library: re-encoded
 # copies stay within about 16 bits, while different expressions of one character
 # on the same background differ by 22+ bits, so 16 keeps such variants apart.
@@ -156,7 +158,16 @@ def in_inbox(item) -> bool:
     return not item["tags"] or any(tag in INBOX_TAGS for tag in item["tags"])
 
 
-class Library:
+def plain(text: str) -> str:
+    """Text without spaces or punctuation, so OCR line breaks never block a match."""
+    return re.sub(r"[\W_]+", "", text)
+
+
+class BlockedError(ValueError):
+    """The picture matches one an admin blocked from the library."""
+
+
+class Library(CurationMixin):
     def __init__(self, root: Path, max_bytes: int = 15 * 1048576):
         self.root = root
         self.resources = root / "resource"
@@ -206,6 +217,7 @@ class Library:
                     undone INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            connection.executescript(self.CURATION_SCHEMA)
             columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(images)")
             }
@@ -231,6 +243,20 @@ class Library:
                 # 1 = submitted by a member and waiting for an admin (review mode).
                 connection.execute(
                     "ALTER TABLE images ADD COLUMN review INTEGER NOT NULL DEFAULT 0"
+                )
+            if "ai_checked" not in columns:
+                # 0 = not looked at by the AI yet, 1 = described, 2 = failed.
+                connection.execute(
+                    "ALTER TABLE images ADD COLUMN ai_checked INTEGER NOT NULL DEFAULT 0"
+                )
+            if "ai_tags" not in columns:
+                connection.execute(
+                    "ALTER TABLE images ADD COLUMN ai_tags TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "shared" not in columns:
+                # 1 = visible in every group even in per-group library mode.
+                connection.execute(
+                    "ALTER TABLE images ADD COLUMN shared INTEGER NOT NULL DEFAULT 0"
                 )
             version = connection.execute(
                 "SELECT value FROM meta WHERE key='phash_version'"
@@ -265,6 +291,15 @@ class Library:
                 );
                 CREATE INDEX IF NOT EXISTS send_scope_at ON send_log(scope, at);
             """)
+            connection.executescript(self.INSIGHTS_SCHEMA)
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(send_log)")
+            }
+            if "user" not in columns:
+                # Who asked for the picture, for the monthly chat report.
+                connection.execute(
+                    "ALTER TABLE send_log ADD COLUMN user TEXT NOT NULL DEFAULT ''"
+                )
         self._fold_alias_tags()
 
     @contextmanager
@@ -336,7 +371,7 @@ class Library:
                 (
                     item,
                     [tag.casefold() for tag in item["tags"]],
-                    (item["caption"] + " " + item["ocr"]).casefold(),
+                    plain(item["caption"] + item["ocr"]).casefold(),
                 )
             )
         with self._lock:
@@ -350,14 +385,20 @@ class Library:
         item = dict(row)
         item["tags"] = json.loads(item["tags"])
         item["scopes"] = json.loads(item.get("scopes") or "[]")
+        item["ai_tags"] = json.loads(item.get("ai_tags") or "[]")
         item.pop("phash_checked", None)
-        for key in ("width", "height", "frames", "review"):
+        for key in ("width", "height", "frames", "review", "ai_checked", "shared"):
             item.setdefault(key, 0)
         return item
 
     @staticmethod
     def copy(item):
-        return dict(item, tags=list(item["tags"]), scopes=list(item["scopes"]))
+        return dict(
+            item,
+            tags=list(item["tags"]),
+            scopes=list(item["scopes"]),
+            ai_tags=list(item.get("ai_tags", [])),
+        )
 
     def path(self, item):
         path = (self.resources / item["filename"]).resolve()
@@ -389,6 +430,8 @@ class Library:
             facts = analyze(data)
         except (OSError, ValueError):
             facts = {"phash": "", "width": 0, "height": 0, "frames": 0}
+        if self.is_blocked(digest, facts["phash"]):
+            raise BlockedError("这张图片已被管理员拉黑，不会再收录")
         try:
             return self._add(
                 data,
@@ -489,8 +532,9 @@ class Library:
         """Find images; the query syntax is shared by chat and the web page.
 
         Words in a group must all match, "-word" excludes, "|" separates
-        alternatives and "#12" picks an id. A word matches a tag exactly, an
-        alias, part of a tag (when partial is on) or the description/OCR text.
+        alternatives, "#12" picks an id and "@name" an image pack. A word
+        matches a tag exactly, an alias, part of a tag (when partial is on) or
+        the description/OCR text, ignoring spaces and punctuation there.
         "best" sorts by how well an image matched, then by boost (how often a
         group used it), then newest first.
         """
@@ -501,11 +545,19 @@ class Library:
         entries = self._entries()
         aliases = self.aliases()
         fold = (lambda x: x) if case_sensitive else str.casefold
+        packs = self.pack_members(
+            t.lstrip("-")[1:]
+            for terms in groups
+            for t in terms
+            if t.lstrip("-").startswith("@")
+        )
 
         def score(entry, term, allow_partial):
             item, folded_tags, folded_text = entry
             if term.startswith("#"):
                 return 3 if str(item["id"]) == term[1:] else 0
+            if term.startswith("@") and term[1:].casefold() in packs:
+                return 3 if item["id"] in packs[term[1:].casefold()] else 0
             key = fold(term)
             tags = item["tags"] if case_sensitive else folded_tags
             if key in tags:
@@ -516,8 +568,9 @@ class Library:
             if allow_partial and any(key in t for t in tags):
                 return 1
             text = (
-                item["caption"] + " " + item["ocr"] if case_sensitive else folded_text
+                plain(item["caption"] + item["ocr"]) if case_sensitive else folded_text
             )
+            key = plain(key)
             return 0.5 if key and key in text else 0
 
         result, scores = [], {}
@@ -673,6 +726,7 @@ class Library:
                         (json.dumps(tags, ensure_ascii=False), item["id"]),
                     )
                     changed += 1
+            self.rename_curated(connection, old, new)
         return changed
 
     def recycle(self, ids, restore=False):
@@ -1290,6 +1344,8 @@ class Library:
             reasons.setdefault(tag, reason)
 
         entries = [e[0] for e in self._entries() if not e[0]["deleted"]]
+        for tag in item.get("ai_tags") or []:
+            vote(tag, 5, "AI 识图建议")
         if len(item["phash"]) == HASH_BITS // 2:
             mine = hash_parts(item["phash"])
             near = sorted(
@@ -1448,10 +1504,10 @@ class Library:
         best = max((overlap for overlap, _ in pool), default=0)
         return [self.copy(i) for overlap, i in pool if overlap == best], top
 
-    def record_send(self, scope, item, kind="", query=""):
+    def record_send(self, scope, item, kind="", query="", user=""):
         with self.insights_db() as connection:
             connection.execute(
-                "INSERT INTO send_log(at, scope, image_id, digest, kind, query) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO send_log(at, scope, image_id, digest, kind, query, user) VALUES(?,?,?,?,?,?,?)",
                 (
                     time.time(),
                     scope,
@@ -1459,6 +1515,7 @@ class Library:
                     item["digest"],
                     kind,
                     query[:200],
+                    user,
                 ),
             )
             connection.execute(
@@ -1772,6 +1829,24 @@ class Library:
         finally:
             self.invalidate()
 
+    def catalog(self, known=""):
+        """Every image record and alias, for an instance that mirrors this library.
+
+        known is the signature the mirror already has; an unchanged library
+        answers with just {"unchanged": True}.
+        """
+        signature = self._signature()
+        signature = f"{signature[0]}-{signature[1]}" if signature else ""
+        if known and known == signature:
+            return {"unchanged": True}
+        return {
+            "signature": signature,
+            "hash_version": HASH_VERSION,
+            "images": [self.copy(item) for item, _, _ in self._entries()],
+            "aliases": self.aliases(),
+            **self.curation_catalog(),
+        }
+
     def export(self):
         items = self.search() + self.search(deleted=True)
         path = self.cache / f"memeharbor-backup-{uuid.uuid4().hex}.zip"
@@ -1815,13 +1890,16 @@ class Library:
                 pending.append((info, tags, item))
             mappings = []
             for info, tags, old in pending:
-                item, duplicate = self.add(
-                    self.read_archive_image(archive, info),
-                    tags,
-                    str(old.get("owner", "")),
-                    str(old.get("origin", "")),
-                    restore_duplicate=False,
-                )
+                try:
+                    item, duplicate = self.add(
+                        self.read_archive_image(archive, info),
+                        tags,
+                        str(old.get("owner", "")),
+                        str(old.get("origin", "")),
+                        restore_duplicate=False,
+                    )
+                except BlockedError:
+                    continue
                 if not duplicate:
                     self.annotate(
                         item["id"], old.get("caption", ""), old.get("ocr", "")

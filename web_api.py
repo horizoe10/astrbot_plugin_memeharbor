@@ -2,15 +2,40 @@
 
 import asyncio
 import base64
+import hashlib
+import re
+import time
 import uuid
 
+from astrbot.api import logger
 from astrbot.api.web import error_response, file_response, json_response, request
 
-from .library import INBOX_TAGS, SORTS, in_inbox, tags_from
+from . import memepack, studio
+from .curation import DIMENSIONS
+from .library import INBOX_TAGS, SORTS, BlockedError, in_inbox, tags_from
+from .remote import RemoteLibrary
 
 PLUGIN = "astrbot_plugin_memeharbor"
 VIEWS = ("all", "inbox", "trash", "review")
 MAX_BATCH = 10000
+# Library methods an instance using this library remotely may run here.
+REMOTE_CALLS = {
+    "add",
+    "update_tags",
+    "rename_tag",
+    "recycle",
+    "annotate",
+    "save_ai",
+    "flag_review",
+    "block",
+    "set_shared",
+    "undo",
+    "mark_sent",
+    "snapshot",
+    "tagged_ids",
+    "log_operation",
+    "operations",
+}
 
 
 def data_url(data, mime="image/webp"):
@@ -53,6 +78,8 @@ def light(item):
         "width": item.get("width", 0),
         "height": item.get("height", 0),
         "frames": item.get("frames", 0),
+        "shared": bool(item.get("shared")),
+        "ai": item.get("ai_checked", 0),
     }
 
 
@@ -81,15 +108,25 @@ class GalleryAPI:
             ("upload", self.gallery_upload, ["POST"]),
             ("export", self.gallery_export, ["GET"]),
             ("file/<image_id>", self.gallery_file, ["GET"]),
+            ("packs", self.web_packs, ["GET"]),
+            ("pack_action", self.web_pack_action, ["POST"]),
+            ("pack_export/<pack_id>", self.web_pack_export, ["GET"]),
+            ("collect_url", self.web_collect_url, ["POST"]),
+            ("caption_preview", self.web_caption_preview, ["POST"]),
+            ("health", self.web_health, ["GET"]),
+            ("ai", self.web_ai, ["POST"]),
+            ("remote/catalog", self.remote_catalog, ["GET"]),
+            ("remote/call", self.remote_call, ["POST"]),
         ):
             context.register_web_api(
                 f"/{PLUGIN}/{endpoint}", handler, methods, "MemeHarbor gallery"
             )
 
-    @staticmethod
-    def check_login():
+    def check_login(self):
         if not request.username:
             raise ValueError("请通过已登录的 AstrBot 管理面板打开图库")
+        if isinstance(self.library, RemoteLibrary):
+            raise ValueError("本实例正在使用远程图库，请到主实例的网页图库整理图片")
 
     async def respond(self, build, status=400):
         """Run a blocking builder off the event loop with the shared error shape."""
@@ -104,6 +141,7 @@ class GalleryAPI:
     def card(self, item):
         public = light(item)
         public["caption"], public["ocr"] = item["caption"], item["ocr"]
+        public["ai_tags"] = item.get("ai_tags") or []
         try:
             public["thumbnail"] = data_url(self.library.thumbnail_data(item))
         except (OSError, ValueError):
@@ -170,6 +208,9 @@ class GalleryAPI:
                 },
                 "operations": self.library.operations(5),
                 "ai_enabled": bool(self.config.get("ai_enabled", False)),
+                "ai_batch": bool(self.config.get("ai_batch", False)),
+                "ai": self.library.ai_progress(),
+                "packs": len(self.library.packs()),
                 "library_scope": self.config.get("library_scope", "shared"),
                 "review_mode": bool(self.config.get("review_mode", False)),
                 "last_backup": self.library.last_backup(self.backups),
@@ -226,6 +267,8 @@ class GalleryAPI:
                 self.card(item),
                 preview=data_url(data, mime),
                 owner=item["owner"],
+                template=self.library.templates().get(item["id"]),
+                packs=self.library.image_packs(item["id"]),
                 **meta,
             )
 
@@ -254,6 +297,9 @@ class GalleryAPI:
                 "tags": self.library.tag_overview(30),
                 "inbox_tags": list(INBOX_TAGS),
                 "aliases": self.library.aliases(),
+                "dimensions": self.library.dimensions(),
+                "dimension_names": list(DIMENSIONS),
+                "counters": self.library.counters(),
             }
 
         return await self.respond(build)
@@ -589,6 +635,83 @@ class GalleryAPI:
             if result["conflicts"]:
                 message += f"（{result['conflicts']} 张之后又被改过，已保留现状）"
             return {"message": message, **result}
+        if action == "dimension_set":
+            tags = [str(t) for t in body.get("tags") or [] if str(t).strip()]
+            dimension = str(body.get("dimension") or "")
+            if not tags:
+                raise ValueError("请先选择标签")
+            count = library.set_dimension(tags, dimension)
+            if dimension:
+                return {"message": f"已把 {count} 个标签归到「{dimension}」"}
+            return {"message": f"已清除 {count} 个标签的维度"}
+        if action == "counters_set":
+            answers = library.set_counters(
+                body.get("tag", ""), body.get("counters") or []
+            )
+            if answers:
+                return {
+                    "message": f"「{body.get('tag')}」的对线标签：{'、'.join(answers)}"
+                }
+            return {"message": f"已清除「{body.get('tag')}」的对线标签"}
+        if action == "counters_starter":
+            added = library.add_starter_counters()
+            if not added:
+                return {
+                    "message": "常用的对线组合需要两边的标签都在图库里，现在没有可以添加的"
+                }
+            return {"message": f"已添加 {added} 组常用对线标签"}
+        if action in {"block", "flag", "share", "unshare"}:
+            if not ids:
+                raise ValueError("请先选择图片")
+            change, summary, message = {
+                "block": (
+                    lambda: library.block(ids, str(body.get("reason", ""))),
+                    f"拉黑 {len(ids)} 张图片",
+                    f"已拉黑 {len(ids)} 张，图片移入回收站，以后不会再被收录",
+                ),
+                "flag": (
+                    lambda: library.flag_review(ids),
+                    f"把 {len(ids)} 张图片移回待审核",
+                    f"已把 {len(ids)} 张移回待审核，群里暂时搜不到",
+                ),
+                "share": (
+                    lambda: library.set_shared(ids, True),
+                    f"共享 {len(ids)} 张图片",
+                    f"已共享 {len(ids)} 张，分群图库时每个群都能搜到",
+                ),
+                "unshare": (
+                    lambda: library.set_shared(ids, False),
+                    f"取消共享 {len(ids)} 张图片",
+                    f"已取消共享 {len(ids)} 张",
+                ),
+            }[action]
+            _, operation = self.logged(action, summary, ids, change)
+            return {"message": message, "count": len(ids), "undo": operation}
+        if action == "unblock":
+            library.unblock(body.get("block_id"))
+            return {"message": "已移出黑名单，以后可以再收这张图"}
+        if action == "slim":
+            if not ids:
+                raise ValueError("请先选择图片")
+            changed, saved = library.slim(ids)
+            return {
+                "message": f"已压缩 {changed} 张，省下 {saved / 1048576:.1f} MB"
+                if changed
+                else "这些图已经不大，或压缩后也小不了多少，没有改动",
+                "count": changed,
+            }
+        if action == "template_set":
+            if len(ids) != 1:
+                raise ValueError("请选择一张图片")
+            library.set_template(
+                ids[0], body.get("box"), str(body.get("style", "white"))
+            )
+            return {"message": "已设为配字模板，群里发「配字 标签 文字」就会用它"}
+        if action == "template_remove":
+            if len(ids) != 1:
+                raise ValueError("请选择一张图片")
+            library.remove_template(ids[0])
+            return {"message": "已取消配字模板"}
         raise ValueError("未知操作")
 
     async def gallery_upload(self):
@@ -600,7 +723,7 @@ class GalleryAPI:
             if upload is None:
                 raise ValueError("请选择图片、普通图片 ZIP 或本插件备份")
             is_zip = str(upload.filename or "").lower().endswith(".zip")
-            limit = 30 * 1048576 if is_zip else self.library.max_bytes
+            limit = memepack.MAX_PACK_BYTES if is_zip else self.library.max_bytes
             data = await upload.read(limit + 1)
             if len(data) > limit:
                 raise ValueError(f"上传文件不能超过 {limit // 1048576} MB")
@@ -608,20 +731,44 @@ class GalleryAPI:
                 if is_zip:
                     temporary = self.library.cache / f"import-{uuid.uuid4().hex}.zip"
                     await asyncio.to_thread(temporary.write_bytes, data)
-                    report = await asyncio.to_thread(
-                        self.library.import_upload_archive,
-                        temporary,
-                        "web:" + request.username,
+                    if await asyncio.to_thread(memepack.is_pack_archive, temporary):
+                        report = await asyncio.to_thread(
+                            memepack.import_pack,
+                            self.library,
+                            temporary,
+                            "web:" + request.username,
+                            False,
+                            "upload",
+                        )
+                    else:
+                        report = await asyncio.to_thread(
+                            self.library.import_upload_archive,
+                            temporary,
+                            "web:" + request.username,
+                        )
+                    head = (
+                        f"已导入图包「{report['pack']}」："
+                        if "pack" in report
+                        else "已"
                     )
                     return json_response(
                         {
-                            "message": f"已处理 {report['imported']} 张图片，新增 {report['added']} 张，重复合并 {report['duplicates']} 张，跳过 {report['skipped']} 个文件，失败 {report['failed']} 张",
+                            "message": f"{head}处理 {report['imported']} 张图片，新增 {report['added']} 张，重复合并 {report['duplicates']} 张，跳过 {report['skipped']} 个文件，失败 {report['failed']} 张",
                             **report,
                         }
                     )
-                item, duplicate = await asyncio.to_thread(
-                    self.library.add, data, ["待整理"], "web:" + request.username, "web"
-                )
+                try:
+                    item, duplicate = await asyncio.to_thread(
+                        self.library.add,
+                        data,
+                        ["待整理"],
+                        "web:" + request.username,
+                        "web",
+                    )
+                except BlockedError as exc:
+                    raise ValueError(
+                        "这张图在黑名单里，可以在「体检」里移出黑名单"
+                    ) from exc
                 return json_response(
                     {
                         "message": f"图片 {item['id']} {'已在图库中，已合并' if duplicate else '已导入'}",
@@ -666,3 +813,335 @@ class GalleryAPI:
             )
         except ValueError as exc:
             return error_response(str(exc), status_code=404)
+
+    # ---------- image packs and subscriptions ----------
+
+    async def web_packs(self):
+        def build():
+            return {
+                "packs": self.library.packs(),
+                "subscriptions": self.library.subscriptions(),
+            }
+
+        return await self.respond(build)
+
+    async def web_pack_action(self):
+        try:
+            self.check_login()
+            body = await request.json(default={})
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            action = body.get("action")
+            if action == "check":
+                subscription = next(
+                    (
+                        s
+                        for s in await asyncio.to_thread(self.library.subscriptions)
+                        if s["id"] == body.get("id")
+                    ),
+                    None,
+                )
+                if subscription is None:
+                    raise ValueError("没有找到这个订阅")
+                return json_response(
+                    {"message": await self.refresh_subscription(subscription)}
+                )
+            selection = body.get("select")
+            if isinstance(selection, dict):
+                # "Select every result" in the library adds all matches to a pack.
+                items = await asyncio.to_thread(
+                    self.select,
+                    str(selection.get("q", "")),
+                    str(selection.get("view", "all")),
+                )
+                body["ids"] = [item["id"] for item in items]
+            async with self.mutation:
+                result = await asyncio.to_thread(self.apply_pack_action, action, body)
+            return json_response(result)
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+
+    def apply_pack_action(self, action, body):
+        library = self.library
+        ids = body.get("ids") or []
+        if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+            raise ValueError("图片编号格式错误")
+        if action in {"create", "update"}:
+            pack = library.save_pack(
+                body.get("name", ""),
+                body.get("description", ""),
+                body.get("query", ""),
+                body.get("id") if action == "update" else None,
+            )
+            if ids:
+                library.pack_add(pack["id"], ids)
+            verb = "创建" if action == "create" else "保存"
+            return {"message": f"已{verb}图包「{pack['name']}」", "pack": pack}
+        if action == "delete":
+            pack = library.pack(int(body.get("id")))
+            library.delete_pack(pack["id"])
+            return {"message": f"已删除图包「{pack['name']}」，图片本身不受影响"}
+        if action in {"add", "remove"}:
+            pack = library.pack(int(body.get("id")))
+            if not ids:
+                raise ValueError("请先选择图片")
+            if action == "add":
+                library.pack_add(pack["id"], ids)
+                return {"message": f"已把 {len(ids)} 张加入「{pack['name']}」"}
+            library.pack_remove(pack["id"], ids)
+            return {
+                "message": f"已从「{pack['name']}」移出 {len(ids)} 张；符合图包搜索条件的图仍会算在包里"
+            }
+        if action == "subscribe":
+            library.add_subscription(body.get("url", ""), bool(body.get("review")))
+            return {"message": "已订阅，点「检查更新」马上导入，之后每天自动检查一次"}
+        if action == "unsubscribe":
+            library.remove_subscription(body.get("id"))
+            return {"message": "已取消订阅，已经导入的图片保留"}
+        raise ValueError("未知操作")
+
+    async def web_pack_export(self, pack_id):
+        try:
+            self.check_login()
+            pack = await asyncio.to_thread(self.library.pack, int(pack_id))
+            async with self.mutation:
+                path = await asyncio.to_thread(
+                    memepack.export_pack,
+                    self.library,
+                    pack["id"],
+                    str(request.username),
+                )
+            safe = re.sub(r'[\\/:*?"<>|]', "_", pack["name"])
+            return file_response(
+                path, filename=f"{safe}.memepack.zip", content_type="application/zip"
+            )
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+
+    async def refresh_subscription(self, subscription):
+        """Download a subscribed pack and import it when it changed; returns a summary."""
+        target = self.library.cache / f"subscription-{uuid.uuid4().hex}.zip"
+        known = subscription["etag"]
+        try:
+            etag = await memepack.download(
+                subscription["url"],
+                target,
+                "" if known.startswith("sha256:") else known,
+            )
+            if etag == "":
+                # No ETag from the server: compare the file itself.
+                data = await asyncio.to_thread(target.read_bytes)
+                etag = "sha256:" + hashlib.sha256(data).hexdigest()
+            if etag is None or etag == known:
+                status = "没有更新"
+            else:
+                async with self.mutation:
+                    report = await asyncio.to_thread(
+                        memepack.import_pack,
+                        self.library,
+                        target,
+                        "subscription",
+                        bool(subscription["inbox"]),
+                        subscription["url"],
+                    )
+                status = f"新增 {report['added']} 张，已有 {report['duplicates']} 张"
+                await asyncio.to_thread(
+                    self.library.update_subscription,
+                    subscription["id"],
+                    name=report["pack"],
+                    etag=etag,
+                    added=subscription["added"] + report["added"],
+                )
+        except Exception as exc:
+            status = str(exc) if isinstance(exc, ValueError) else "下载或导入失败"
+            await asyncio.to_thread(
+                self.library.update_subscription,
+                subscription["id"],
+                checked=time.time(),
+                status=status,
+            )
+            raise ValueError(status) from exc
+        finally:
+            target.unlink(missing_ok=True)
+        await asyncio.to_thread(
+            self.library.update_subscription,
+            subscription["id"],
+            checked=time.time(),
+            status=status,
+        )
+        return status
+
+    async def subscription_loop(self):
+        """Check every subscribed pack once a day."""
+        while True:
+            try:
+                for subscription in await asyncio.to_thread(self.library.subscriptions):
+                    if time.time() - subscription["checked"] < 86400:
+                        continue
+                    try:
+                        await self.refresh_subscription(subscription)
+                    except ValueError as exc:
+                        logger.warning(
+                            "MemeHarbor pack subscription %s: %s",
+                            subscription["url"],
+                            exc,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("MemeHarbor pack subscriptions failed", exc_info=True)
+            await asyncio.sleep(3600)
+
+    # ---------- quick collect, captions, health and AI ----------
+
+    async def web_collect_url(self):
+        """Add one picture by URL or base64 data; used by the page and the userscript."""
+        try:
+            self.check_login()
+            body = await request.json(default={})
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            url = str(body.get("url") or "").strip()
+            encoded = str(body.get("data") or "")
+            if url:
+                if not re.match(r"^https?://", url):
+                    raise ValueError("只支持 http:// 或 https:// 开头的图片地址")
+                data = await self.media.read(url)
+            elif encoded:
+                data = await self.media.read(
+                    encoded
+                    if encoded.startswith("data:image/")
+                    else "base64://" + encoded
+                )
+            else:
+                raise ValueError("请提供图片地址或图片数据")
+            labels = self.library.canonical(tags_from(body.get("tags") or "")) or [
+                "待整理"
+            ]
+            async with self.mutation:
+                try:
+                    item, duplicate = await asyncio.to_thread(
+                        self.library.add,
+                        data,
+                        labels,
+                        "web:" + str(request.username),
+                        "web",
+                    )
+                except BlockedError as exc:
+                    raise ValueError("这张图在黑名单里") from exc
+            return json_response(
+                {
+                    "message": f"图片 {item['id']} 已在图库中，已补上标签"
+                    if duplicate
+                    else f"已收进图库：#{item['id']}（{'、'.join(labels)}）",
+                    "id": item["id"],
+                    "duplicate": duplicate,
+                }
+            )
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+        except Exception:
+            return error_response("下载图片失败，请检查地址", status_code=400)
+
+    async def web_caption_preview(self):
+        try:
+            self.check_login()
+            body = await request.json(default={})
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            text = str(body.get("text") or "").strip()[:80] or "配字预览"
+
+            def build():
+                item = self.library.get(body.get("id"), True)
+                data, suffix = studio.caption(
+                    self.library.path(item),
+                    text,
+                    body.get("box"),
+                    str(body.get("style") or "white"),
+                )
+                mime = "image/gif" if suffix == ".gif" else "image/png"
+                return {"preview": data_url(data, mime)}
+
+            return json_response(await asyncio.to_thread(build))
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+
+    async def web_health(self):
+        def build():
+            report = self.library.health()
+            return {
+                "groups": {
+                    name: [dict(light(e), bytes=e["bytes"]) for e in entries[:300]]
+                    for name, entries in report.items()
+                },
+                "counts": {name: len(entries) for name, entries in report.items()},
+                "blocked": [
+                    {
+                        "id": row["id"],
+                        "reason": row["reason"],
+                        "at": row["at"],
+                        "thumbnail": data_url(row["thumbnail"])
+                        if row["thumbnail"]
+                        else None,
+                    }
+                    for row in self.library.blocked()
+                ],
+                "ai": self.library.ai_progress(),
+            }
+
+        return await self.respond(build)
+
+    async def web_ai(self):
+        try:
+            self.check_login()
+            body = await request.json(default={})
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            action = body.get("action")
+            if action == "retry":
+                count = await asyncio.to_thread(self.library.retry_ai_failed)
+                return json_response(
+                    {"message": f"已把 {count} 张识别失败的图放回队列"}
+                )
+            if (
+                not self.config.get("ai_enabled", False)
+                or not str(self.config.get("ai_provider_id", "")).strip()
+            ):
+                raise ValueError("请先在插件配置中开启 AI，并选择 AI 使用的模型")
+            if action == "batch":
+                limit = min(20, max(1, int(body.get("count") or 10)))
+                result = await self.run_ai_batch(limit)
+                message = f"识别了 {result['done']} 张"
+                if result["failed"]:
+                    message += f"，{result['failed']} 张失败（模型需要支持看图）"
+                return json_response(dict(result, message=message))
+            if action == "classify":
+                count = await self.classify_tags()
+                return json_response({"message": f"AI 把 {count} 个标签分好了维度"})
+            raise ValueError("未知操作")
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+
+    # ---------- other instances using this library ----------
+
+    async def remote_catalog(self):
+        known = str(request.query.get("known", ""))
+        return await self.respond(lambda: self.library.catalog(known))
+
+    async def remote_call(self):
+        try:
+            self.check_login()
+            body = await request.json(default={})
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            method, args = body.get("method"), body.get("args")
+            if method not in REMOTE_CALLS or not isinstance(args, list):
+                raise ValueError("不支持的远程图库操作，请确认两边的表情港湾版本一致")
+            if method == "add" and args:
+                # Pictures travel as base64 inside the JSON body.
+                args[0] = base64.b64decode(args[0], validate=True)
+            async with self.mutation:
+                result = await asyncio.to_thread(getattr(self.library, method), *args)
+            return json_response({"result": result})
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
