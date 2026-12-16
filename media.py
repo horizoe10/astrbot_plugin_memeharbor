@@ -12,7 +12,7 @@ import aiohttp
 from astrbot.api.message_components import Reply
 
 from .library import inspect_image
-from .records import ImageSources, event_sources, expand_records, onebot_action
+from .records import ImageSources, event_sources, expand_records, field, onebot_action
 
 
 class MediaLoader:
@@ -117,19 +117,19 @@ class MediaLoader:
 
     @staticmethod
     def raw_urls(event):
+        """Image URLs in a raw QQ official message.
+
+        Quoted messages (type 103) and chat records (type 102) keep their
+        content in msg_elements, which can nest for records inside records.
+        Pictures found there win over the pictures sent with the command.
+        """
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-
-        def field(value, name, default=None):
-            return (
-                value.get(name, default)
-                if isinstance(value, dict)
-                else getattr(value, name, default)
-            )
-
         attachments = []
-        if str(field(raw, "message_type", "")) == "103":
-            for element in field(raw, "msg_elements", []) or []:
-                attachments.extend(field(element, "attachments", []) or [])
+        pending = list(field(raw, "msg_elements", None) or [])
+        while pending:
+            element = pending.pop(0)
+            attachments.extend(field(element, "attachments", None) or [])
+            pending.extend(field(element, "msg_elements", None) or [])
         if not attachments:
             attachments = field(raw, "attachments", []) or []
         result = []
@@ -144,6 +144,9 @@ class MediaLoader:
                 or Path(urlparse(url).path).suffix.lower()
                 in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
             ):
+                # QQ sends some attachment URLs as bare host/path.
+                if "://" not in url and not url.startswith("//"):
+                    url = "https://" + url
                 result.append(url)
         return result
 
@@ -215,15 +218,35 @@ class MediaLoader:
         sources = event_sources(event)
         segments, errors = await expand_records(event, sources, self.timeout)
         result = []
+        seen = set()
         for segment in segments:
+            seen.update(
+                url_key(source)
+                for source in (
+                    getattr(segment, "url", None),
+                    getattr(segment, "file", None),
+                )
+                if isinstance(source, str)
+            )
             try:
                 result.append(await self.read_segment(event, segment))
             except Exception as exc:
                 errors.append(str(exc))
-        if not segments and not sources.is_record:
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        # QQ official adapters surface only the first layer of a quoted chat
+        # record; its raw msg_elements hold the rest. Skip pictures already read.
+        if not sources.is_record and (not segments or field(raw, "msg_elements", None)):
             for url in self.raw_urls(event):
+                if url_key(url) in seen:
+                    continue
+                seen.add(url_key(url))
                 try:
                     result.append(await self.read(url))
                 except (TimeoutError, OSError, ValueError, aiohttp.ClientError) as exc:
                     errors.append(type(exc).__name__)
         return result, errors
+
+
+def url_key(url):
+    """Compare picture URLs regardless of the scheme an adapter added."""
+    return url.split("://", 1)[-1].lstrip("/")
