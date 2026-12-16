@@ -23,6 +23,9 @@ export function Home() {
   const misses = data.misses;
   const similar = data.similar_groups;
   const backup = data.backup_days ? (data.last_backup ? '上次自动备份 ' + fmtAgo(data.last_backup) : '还没有自动备份') : '自动备份已关闭';
+  const ai = data.ai;
+  const aiHint = !data.ai_enabled ? '在插件配置中开启 AI 后，可以识别图里的文字，群里用「搜台词」找图'
+    : ai.pending ? (data.ai_batch ? '后台正在慢慢识别，还剩 ' + ai.pending + ' 张' : '还有 ' + ai.pending + ' 张没识别，可以开启后台识图') : '全部识别完了';
   return html`<div class="page home">
     <header class="page-head">
       <div><h1>今天的表情港湾</h1><p class="muted">图库共 ${s.total} 张 · ${s.tags} 个标签 · 近 7 天新增 ${s.added_week} 张 · 累计发出 ${s.sent} 次 · ${backup}</p></div>
@@ -38,6 +41,8 @@ export function Home() {
         hint=${misses.length ? '「' + misses[0].query + '」等 ' + misses.length + ' 个词没有结果' : data.searches ? '最近大家搜的都能找到' : '群里搜图后，这里会显示搜不到的词'} action="看看缺什么" onClick=${() => go('insights')} />
       <${Task} icon="tag" title="标签健康" value=${data.health.duplicates} unit=" 组" tone=${data.health.duplicates ? 'warn' : ''}
         hint=${data.health.example ? '「' + data.health.example.other + '」和「' + data.health.example.keep + '」可能是同一个意思' : data.health.singletons + ' 个标签只有 1 张图'} action="整理标签" onClick=${() => go('tags')} />
+      <${Task} icon="spark" title="AI 识图" value=${ai.done} unit=${' / ' + ai.total + ' 张'} tone=${data.ai_enabled && !ai.pending ? 'done' : ''}
+        hint=${aiHint} action="去体检" onClick=${() => go('checkup')} />
     </section>
     <div class="columns">
       <section class="card">

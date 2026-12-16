@@ -54,6 +54,7 @@ function QueryBox({ value, onSubmit }) {
 export function Library() {
   const route = useStore((s) => s.route);
   const counts = useStore((s) => s.counts);
+  const packs = useStore((s) => s.packs);
   const params = route.params;
   const view = params.get('view') || 'all';
   const q = params.get('q') || '';
@@ -65,6 +66,7 @@ export function Library() {
   const [selected, setSelected] = useState(() => new Set());
   const [allResults, setAll] = useState(false);
   const [batchTags, setBatchTags] = useState([]);
+  const [packChoice, setPackChoice] = useState('');
   const box = useRef(null);
   const anchor = useRef(null);
   const loading = useRef(false);
@@ -133,10 +135,18 @@ export function Library() {
     if ((name === 'add' || name === 'remove') && !batchTags.length) return toast('先输入要添加或移除的标签', 'error');
     if (name === 'reject' && !(await confirm('不通过投稿', '把所选的 ' + count + ' 张投稿移入回收站？之后可以恢复。', '不通过'))) return;
     if (name === 'delete' && !(await confirm('移入回收站', '把所选的 ' + count + ' 张图片移入回收站？之后可以恢复。', '移入回收站'))) return;
+    if (name === 'block' && !(await confirm('拉黑图片', '拉黑所选的 ' + count + ' 张？它们会移入回收站，以后有人再发这些图也不会被收录。', '拉黑'))) return;
     const result = await api.action(name, { tags: batchTags.join(' '), ...payload() });
     toast(result.message, 'ok', result.undo);
     setSelected(new Set()); setAll(false); setBatchTags([]);
     changed([]); refreshShared().catch(() => {});
+  };
+  const addToPack = async () => {
+    if (!count || !packChoice) return;
+    const result = await api.post('pack_action', { action: 'add', id: Number(packChoice), ...payload() });
+    toast(result.message);
+    setSelected(new Set()); setAll(false); setPackChoice('');
+    refreshShared().catch(() => {});
   };
 
   const meaning = describeQuery(q);
@@ -180,7 +190,11 @@ export function Library() {
         <button class="danger" onClick=${() => batch('reject').catch(fail)}>不通过</button>`
         : view !== 'trash' ? html`<${TagInput} compact=${true} value=${batchTags} onChange=${setBatchTags} placeholder="要加减的标签" onSubmit=${() => batch('add').catch(fail)} />
         <button onClick=${() => batch('add').catch(fail)}>添加标签</button><button onClick=${() => batch('remove').catch(fail)}>移除标签</button>
-        <button class="danger" onClick=${() => batch('delete').catch(fail)}>移入回收站</button>`
+        ${packs.length ? html`<select value=${packChoice} aria-label="加入图包" onChange=${(e) => setPackChoice(e.currentTarget.value)}><option value="">加入图包…</option>${packs.map((p) => html`<option key=${p.id} value=${p.id}>${p.name}</option>`)}</select>
+          ${packChoice ? html`<button onClick=${() => addToPack().catch(fail)}>加入</button>` : null}` : null}
+        <button onClick=${() => batch('share').catch(fail)} title="分群图库时，共享的图每个群都能搜到">共享</button>
+        <button class="danger" onClick=${() => batch('delete').catch(fail)}>移入回收站</button>
+        <button class="danger" onClick=${() => batch('block').catch(fail)}>拉黑</button>`
         : html`<button class="primary" onClick=${() => batch('restore').catch(fail)}>恢复所选</button>`}
       <button class="ghost" onClick=${() => { setSelected(new Set()); setAll(false); }}>取消选择</button>
     </div>` : null}

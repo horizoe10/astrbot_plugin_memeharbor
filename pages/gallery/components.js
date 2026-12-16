@@ -21,6 +21,11 @@ const PATHS = {
   spark: 'M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6',
   command: 'M8 4a2 2 0 1 0 0 4h8a2 2 0 1 0 0-4v16a2 2 0 1 0 0-4H8a2 2 0 1 0 0 4z',
   eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  pack: 'M4 8l8-4 8 4v9l-8 4-8-4zM4 8l8 4 8-4M12 12v9',
+  pulse: 'M3 12h4l2-6 4 12 2-6h6',
+  link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  block: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM5.6 5.6l12.8 12.8',
+  share: 'M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8.6 13.5l6.8 4M15.4 6.5l-6.8 4',
 };
 export function Icon({ name, size = 18 }) {
   return html`<svg class="icon" width=${size} height=${size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${PATHS[name] || ''} /></svg>`;
@@ -129,8 +134,11 @@ export async function copy(text) {
 
 /** Refresh counts and the tag catalogue after any change. */
 export async function refreshShared() {
-  const [tags, list] = await Promise.all([api.get('tags'), api.get('list', { limit: 1 })]);
-  set({ tags: tags.tags, aliases: tags.aliases, inboxTags: tags.inbox_tags, counts: list.counts });
+  const [tags, list, packs] = await Promise.all([api.get('tags'), api.get('list', { limit: 1 }), api.get('packs')]);
+  set({
+    tags: tags.tags, aliases: tags.aliases, inboxTags: tags.inbox_tags, counts: list.counts,
+    dimensions: tags.dimensions, dimensionNames: tags.dimension_names, counters: tags.counters, packs: packs.packs,
+  });
 }
 
 export function chatCommand(query) {
@@ -144,10 +152,11 @@ export function describeQuery(query) {
   if (!groups.length) return '';
   return groups.map((g) => {
     const words = g.split(/[\s,，、;；]+/).filter(Boolean);
-    const inc = words.filter((w) => !w.startsWith('-') && !w.startsWith('#'));
+    const inc = words.filter((w) => !w.startsWith('-') && !w.startsWith('#') && !w.startsWith('@'));
     const exc = words.filter((w) => w.startsWith('-')).map((w) => w.slice(1));
     const ids = words.filter((w) => w.startsWith('#'));
-    return [inc.length ? '同时带' + inc.map((w) => '「' + w + '」').join('') : '', exc.length ? '不带' + exc.map((w) => '「' + w + '」').join('') : '', ids.length ? '编号 ' + ids.join(' ') : ''].filter(Boolean).join('，');
+    const packs = words.filter((w) => w.startsWith('@')).map((w) => w.slice(1));
+    return [packs.length ? '在图包' + packs.map((w) => '「' + w + '」').join('') + '里' : '', inc.length ? '同时带' + inc.map((w) => '「' + w + '」').join('') : '', exc.length ? '不带' + exc.map((w) => '「' + w + '」').join('') : '', ids.length ? '编号 ' + ids.join(' ') : ''].filter(Boolean).join('，');
   }).join('；或者 ');
 }
 export { state };

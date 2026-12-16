@@ -12,12 +12,17 @@ from collections import OrderedDict
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.star.star_handler import star_handlers_registry
 
+from .assist import AssistMixin
+from .curation import DIMENSIONS
+from .fun import FunMixin
 from .library import (
     INBOX_TAGS,
     SIMILAR_DISTANCE,
+    BlockedError,
     Library,
     analyze,
     hash_distance,
@@ -26,10 +31,11 @@ from .library import (
     tags_from,
 )
 from .media import MediaLoader
+from .remote import RemoteLibrary
 from .web_api import GalleryAPI
 
 PLUGIN = "astrbot_plugin_memeharbor"
-VERSION = "2.0.3"
+VERSION = "2.2.0"
 COMMANDS = {
     "收集",
     "导入记录",
@@ -58,6 +64,23 @@ COMMANDS = {
     "AI搜图",
     "回一张",
     "撤销修改",
+    "配字",
+    "入典",
+    "改图",
+    "收藏图片",
+    "取消收藏",
+    "我的收藏",
+    "猜图",
+    "补标签",
+    "斗图月报",
+    "斗图年报",
+    "图包列表",
+    "图包",
+    "搜台词",
+    "拉黑图片",
+    "共享图片",
+    "取消共享",
+    "怼",
 }
 # Common words other plugins also use. They are never registered as commands:
 # paging words answer only during this user's own browsing session, and the
@@ -69,6 +92,10 @@ REROLL_WORDS = {"换一张", "换一个", "换张", "再来", "再来一张", "�
 LIKE_WORDS = {"好图", "这张好", "好评"}
 # Quote or attach a picture and send one of these to get a matching one back.
 REPLY_WORDS = {"回一张", "回图", "接一张", "斗一张", "以图回图"}
+# Same, but answer with the picture's counter tags (嘲讽 -> 无语) when set.
+COUNTER_WORDS = {"怼回去", "反击", "对线"}
+# Right after the bot sent pictures, or with a quoted picture when woken.
+FAVORITE_WORDS = {"收藏", "收藏这张", "收藏了"}
 # "3", "发 3", "发 1 3", "第3张": pick from the preview the user is browsing.
 PICK = re.compile(r"^(?:发|要|取|第)?\s*([1-9]\d?(?:\s*[,，、\s]\s*[1-9]\d?)*)\s*张?$")
 # "来张猫" "来两张猫图" "整点猫猫头表情包"
@@ -88,6 +115,9 @@ HELP = """表情港湾 MemeHarbor 使用说明
 搜图 猫 憋笑：同时带这两个标签
 搜图 猫 -伤心：排除某个标签
 搜图 猫 | 狗：满足其一即可
+搜图 @猫猫包 生气：只在某个图包里找
+搜台词 我不理解：按图里的文字找，错一两个字也能找到
+图包列表 · 图包 猫猫包
 查看图片：浏览全部，之后可发「下一页」「上一页」
 
 【发图】
@@ -97,6 +127,22 @@ HELP = """表情港湾 MemeHarbor 使用说明
 直接发送已有标签，例如「猫」，或说「来张猫」「来两张猫图」：快速斗图
 机器人发图后 2 分钟内说「换一张」可以换，说「好图」会让它以后多发
 引用一张表情发「回一张」：找一张同类的图回过去
+引用一张表情发「怼回去」，或发「怼 嘲讽」：用设好的对线标签回击
+
+【收藏】
+机器人发图后 2 分钟内说「收藏」，或引用图片发「收藏」
+我的收藏 · 我的收藏 猫 · 说「来张我的猫」会先从收藏里挑
+收藏图片 12 · 取消收藏 12
+
+【做图】
+配字 熊猫头 今天不想上班：在图上写字，也可以引用一张图发「配字 文字」
+入典：引用群友的一句话，做成语录卡收进图库，可加样式「入典 气泡」「入典 报纸」
+改图 倒放：引用一张图，可用倒放、加速、慢放、鬼畜、镜像、翻转、旋转、裁边、黑白
+改图 闪图 12 34：把几张图拼成闪图
+
+【玩】
+猜图 · 猜图 模糊 · 猜图 描述：直接说出标签就算猜对，猜对后可「补标签 词语」
+斗图月报 · 斗图年报
 
 【整理】
 图片详情 12 · 标签列表 · 图库统计
@@ -104,9 +150,12 @@ HELP = """表情港湾 MemeHarbor 使用说明
 标签重命名 旧 新（管理员）
 删除图片 12 · 图片回收站 · 恢复图片 12
 撤销修改：撤销你最近一次改标签或删除（管理员可撤销任何人的）
+拉黑图片 12：以后再也不收这张图（管理员）
+共享图片 12 · 取消共享 12：分群图库时让所有群都能用（管理员）
 
 【AI（需在插件配置中开启）】
 识图 12 · AI搜图 一只生气的猫
+开启「AI 配图」的群里，和机器人聊天时它会自己挑表情包配合回复
 
 群聊中请按平台方式 @机器人 或使用唤醒前缀。
 网页图库：AstrBot 后台 → 插件 → 表情港湾 MemeHarbor → Pages"""
@@ -126,14 +175,25 @@ def reasons(errors, limit=2):
     "表情港湾 MemeHarbor：跨平台表情包收集与斗图助手，多标签搜图、随机发图与可视化图库管理",
     VERSION,
 )
-class MemeHarborPlugin(Star, GalleryAPI):
+class MemeHarborPlugin(Star, GalleryAPI, AssistMixin, FunMixin):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.config = config if config is not None else {}
-        self.library = Library(
-            StarTools.get_data_dir(PLUGIN),
-            self.number("max_image_mb", 15, 1, 30) * 1048576,
-        )
+        data_dir = StarTools.get_data_dir(PLUGIN)
+        max_bytes = self.number("max_image_mb", 15, 1, 30) * 1048576
+        remote_url = str(self.config.get("remote_url", "") or "").strip()
+        if remote_url:
+            # One mirror folder per main instance, so switching back and forth
+            # never mixes catalogs or send history; the local library is untouched.
+            mirror = hashlib.sha256(remote_url.encode()).hexdigest()[:12]
+            self.library = RemoteLibrary(
+                data_dir / "remote" / mirror,
+                max_bytes,
+                remote_url,
+                str(self.config.get("remote_api_key", "") or "").strip(),
+            )
+        else:
+            self.library = Library(data_dir, max_bytes)
         self.media = MediaLoader(
             self.library.max_bytes,
             self.number("download_timeout", 20, 5, 60),
@@ -150,11 +210,21 @@ class MemeHarborPlugin(Star, GalleryAPI):
         self.group_cooldowns = OrderedDict()
         self.banter_at = OrderedDict()
         self.sightings = OrderedDict()  # chat -> pictures seen, for auto collect
+        self.llm_meme_at = OrderedDict()  # chat -> last send_meme picture
+        self.chatter = OrderedDict()  # chat -> recent messages, for reading the room
+        self.games = OrderedDict()  # chat -> running guessing game
+        self.tag_windows = OrderedDict()  # chat -> picture open for 补标签
         self.tasks = set()
         self.register_gallery(context)
 
     async def initialize(self):
-        self.spawn(self.backup_loop())
+        if isinstance(self.library, RemoteLibrary):
+            self.spawn(self.sync_loop())
+        else:
+            self.spawn(self.backup_loop())
+            self.spawn(self.subscription_loop())
+            self.spawn(self.ai_batch_loop())
+        self.spawn(self.report_loop())
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -185,6 +255,25 @@ class MemeHarborPlugin(Star, GalleryAPI):
             except Exception:
                 logger.warning("MemeHarbor automatic backup failed", exc_info=True)
             await asyncio.sleep(3600)
+
+    async def sync_loop(self):
+        """Remote library: refresh the local mirror once a minute."""
+        reachable = True
+        while True:
+            try:
+                await asyncio.to_thread(self.library.sync)
+                reachable = True
+            except asyncio.CancelledError:
+                raise
+            except ValueError as exc:
+                # Warn once per outage; chat keeps using the last mirror.
+                if reachable:
+                    logger.warning("MemeHarbor remote library: %s", exc)
+                reachable = False
+            except Exception:
+                logger.warning("MemeHarbor remote library sync failed", exc_info=True)
+                reachable = False
+            await asyncio.sleep(60)
 
     def number(self, key, default, low, high):
         try:
@@ -237,7 +326,8 @@ class MemeHarborPlugin(Star, GalleryAPI):
         """Per-group mode: a chat sees its own images plus shared imports.
 
         Images without a chat origin (web, backups, early imports whose origin
-        is a file name or "batch_record") belong to every group.
+        is a file name or "batch_record") and pictures an admin shared belong
+        to every group.
         """
         if not scope or self.config.get("library_scope", "shared") != "group":
             return None
@@ -245,10 +335,45 @@ class MemeHarborPlugin(Star, GalleryAPI):
             ":" not in item["origin"]
             or item["origin"] == scope
             or scope in item["scopes"]
+            or bool(item.get("shared"))
         )
 
     def visible(self, event):
         return None if event is None else self.visible_scope(self.scope(event))
+
+    def blocked_words(self):
+        return [
+            str(word).strip().casefold()
+            for word in self.config.get("blocked_words", []) or []
+            if str(word).strip()
+        ]
+
+    def censored_text(self, text):
+        folded = str(text or "").casefold()
+        return any(word in folded for word in self.blocked_words())
+
+    def censored(self, item):
+        """True when a picture's tags, description or text contain a blocked word."""
+        return self.censored_text(
+            " ".join([*item["tags"], item["caption"], item["ocr"]])
+        )
+
+    def censor(self, text):
+        if self.censored_text(text):
+            raise ValueError("内容里有本群屏蔽的词，换个说法吧")
+
+    async def remember_member(self, event):
+        """Keep a member's name and the chat's address for reports; never breaks chat."""
+        try:
+            await asyncio.to_thread(
+                self.library.remember_member,
+                self.scope(event),
+                self.owner(event),
+                event.get_sender_name() or "",
+                str(getattr(event, "unified_msg_origin", "") or ""),
+            )
+        except Exception:
+            logger.debug("MemeHarbor could not remember a member", exc_info=True)
 
     async def log_search(self, event, query, results, kind="search"):
         # Feeds the web page's "what groups look for" view; never breaks chat.
@@ -258,6 +383,7 @@ class MemeHarborPlugin(Star, GalleryAPI):
             )
         except Exception:
             logger.warning("MemeHarbor could not record a search", exc_info=True)
+        await self.remember_member(event)
 
     async def fetch(self, event, image_id, include_deleted=False):
         item = await asyncio.to_thread(self.library.get, image_id, include_deleted)
@@ -318,6 +444,25 @@ class MemeHarborPlugin(Star, GalleryAPI):
         event.stop_event()
         await self.handle(event, *self.split(event.message_str or ""))
 
+    @filter.llm_tool(name="send_meme")
+    async def send_meme(self, event: AstrMessageEvent, query: str):
+        """在群聊里发一张表情包配合你的回复，适合吐槽、安慰、庆祝、接梗等时候使用，不要每轮都用。
+
+        Args:
+            query(string): 想要的表情包，用一两个情绪、动作或角色词描述，最好是图库已有的标签，例如「无语」「猫 得意」
+        """
+        try:
+            return await self.llm_send_meme(event, query)
+        except ValueError as exc:
+            return f"没有发出表情包：{exc}。请直接用文字回复。"
+
+    @filter.on_llm_request()
+    async def offer_meme_tool(self, event: AstrMessageEvent, req: ProviderRequest):
+        try:
+            await self.prepare_meme_tool(event, req)
+        except Exception:
+            logger.warning("MemeHarbor could not prepare send_meme", exc_info=True)
+
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def quick_reply(self, event: AstrMessageEvent):
         if not self.allowed(event):
@@ -329,7 +474,17 @@ class MemeHarborPlugin(Star, GalleryAPI):
             and not self.woken(event)
             and self.free(event)
         )
-        if (command in COMMANDS or command in PREFIXES) and not free_reply:
+        # Right after a guessing game anyone may add tags without @.
+        window = self.tag_windows.get(self.scope(event))
+        tag_window = (
+            command == "补标签"
+            and bool(args)
+            and bool(window)
+            and window["expires"] >= time.monotonic()
+        )
+        if (command in COMMANDS or command in PREFIXES) and not (
+            free_reply or tag_window
+        ):
             # Bare commands need framework wake recognition. Support an explicit
             # slash, or bare commands when this plugin disables wake.
             if not self.woken(event):
@@ -371,6 +526,17 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 return
         if command in PAGE_WORDS:
             return
+        if tag_window:
+            event.stop_event()
+            await self.guard(event, self.add_game_tags(event, args))
+            return
+        if text and self.games.get(self.scope(event)):
+            try:
+                if await self.game_turn(event, text):
+                    event.stop_event()
+                    return
+            except Exception:
+                logger.exception("MemeHarbor guessing game failed")
         if self.auto_collect_on(event) and self.media.has_direct_image(event):
             self.spawn(self.watch_images(event))
         key = self.user_key(event)
@@ -396,15 +562,26 @@ class MemeHarborPlugin(Star, GalleryAPI):
             return
         woken = self.woken(event)
         free = self.free(event)
+        if text in FAVORITE_WORDS:
+            if woken and self.media.has_media(event):
+                event.stop_event()
+                await self.guard(event, self.favorite_picture(event))
+                return
+            if session:
+                event.stop_event()
+                await self.guard(event, self.favorite_last(event, session))
+                return
         try:
             if (
-                command in REPLY_WORDS
+                (command in REPLY_WORDS or command in COUNTER_WORDS)
                 and not args
                 and (woken or free)
                 and self.media.has_media(event)
             ):
                 event.stop_event()
-                await self.reply_with_image(event, explicit=woken)
+                await self.reply_with_image(
+                    event, explicit=woken, counter=command in COUNTER_WORDS
+                )
                 return
             if (woken or free) and await self.quick_tag(event, text, woken):
                 return
@@ -507,12 +684,20 @@ class MemeHarborPlugin(Star, GalleryAPI):
         count, natural, explicit = self.natural_words(text)
         words += [w for w in natural if w not in words]
         words = [w for w in words if len(w) <= 32]
+        tag, items = "", []
         for word in words:
-            tag = self.trigger_target(word)
-            items = await self.tagged(tag, event)
-            if items:
+            # 「我的猫」 picks from this member's favorites first.
+            found = await self.quick_favorite(event, word)
+            if found:
+                tag, items = found
                 break
-        else:
+        if not items:
+            for word in words:
+                tag = self.trigger_target(word)
+                items = await self.tagged(tag, event)
+                if items:
+                    break
+        if not items:
             if woken and explicit:
                 hints = await asyncio.to_thread(
                     self.library.suggest, natural[-1], self.visible(event)
@@ -563,12 +748,19 @@ class MemeHarborPlugin(Star, GalleryAPI):
         return best[1] if best else None
 
     async def banter(self, event, text):
-        """Banter mode: now and then answer a mentioned tag or a posted sticker."""
+        """Banter mode: now and then answer the room's mood, a mentioned tag or a sticker."""
         if not self.banter_on(event):
             return
         scope = self.scope(event)
+        mood = bool(self.config.get("banter_mood", True)) and bool(text)
         wait = self.number("banter_cooldown", 300, 10, 86400)
         if time.monotonic() - self.banter_at.get(scope, 0) < wait:
+            if mood:
+                # Keep reading the room while cooling down.
+                self.note_chat(event, text)
+            return
+        if mood and await self.mood_banter(event, text):
+            self.remember(self.banter_at, scope, time.monotonic())
             return
         chance = self.number("banter_chance", 15, 1, 100)
         if self.media.has_direct_image(event) and not text:
@@ -580,7 +772,9 @@ class MemeHarborPlugin(Star, GalleryAPI):
             self.remember(self.banter_at, scope, time.monotonic())
             images = await self.media.load_direct(event, 1)
             if images:
-                await self.reply_with_image(event, images[0], explicit=False)
+                await self.reply_with_image(
+                    event, images[0], explicit=False, counter=True
+                )
             return
         if not text or len(text) > 40 or text.startswith(("/", "／")):
             return
@@ -594,8 +788,12 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 event, items, 1, kind="banter", query=tag, quiet=True
             )
 
-    async def reply_with_image(self, event, data=None, explicit=True):
-        """Answer a picture with a different one that shares its likely tags."""
+    async def reply_with_image(self, event, data=None, explicit=True, counter=False):
+        """Answer a picture with a different one that shares its likely tags.
+
+        counter=True answers with the counter tags set for those tags (嘲讽 ->
+        无语) when there are any, otherwise with a picture of the same kind.
+        """
         if data is None:
             images, _ = await self.media.load(event)
             if not images:
@@ -608,18 +806,36 @@ class MemeHarborPlugin(Star, GalleryAPI):
             self.visible(event),
             hashlib.sha256(data).hexdigest(),
         )
+        note = ""
+        if counter and tags:
+            answers = await asyncio.to_thread(self.library.counter_tags, tags)
+            pool = await self.counter_pictures(event, answers)
+            if pool:
+                items, tags = pool, answers
+            elif explicit:
+                note = f"「{'、'.join(tags)}」还没有设置对线标签，可以在网页图库的「标签」里设置"
         if not items:
             if explicit:
-                raise ValueError("图库里还没有和这张同类的图，先收集几张吧")
+                raise ValueError(note or "图库里还没有和这张同类的图，先收集几张吧")
             return
+        if note:
+            await self.say(event, note + "。先回一张同类的")
         await self.send_images(
             event,
             items,
             1,
-            kind="image" if explicit else "banter",
+            kind=("counter" if counter else "image") if explicit else "banter",
             query=" ".join(tags),
             quiet=not explicit,
         )
+
+    async def counter_pictures(self, event, answers):
+        """Pictures carrying any of these counter tags exactly."""
+        if not answers:
+            return []
+        wanted = {self.fold(t) for t in answers}
+        items = await self.search(" | ".join(answers), event=event)
+        return [i for i in items if wanted & {self.fold(t) for t in i["tags"]}]
 
     async def watch_images(self, event):
         """Auto collect: a picture posted by several different people gets saved."""
@@ -720,7 +936,7 @@ class MemeHarborPlugin(Star, GalleryAPI):
             boost = {
                 k: v["sends"] + 2 * v["likes"] - v["swaps"] for k, v in stats.items()
             }
-        return await asyncio.to_thread(
+        items = await asyncio.to_thread(
             self.library.search,
             query,
             deleted,
@@ -731,11 +947,15 @@ class MemeHarborPlugin(Star, GalleryAPI):
             False,
             boost,
         )
+        if self.blocked_words():
+            items = [i for i in items if not self.censored(i)]
+        return items
 
     async def collect(self, event, args, allow_pending=True):
         if self.config.get("collect_admin_only", False) and not self.admin(event):
             raise ValueError("目前只有管理员可以收集图片")
         labels = self.library.canonical(tags_from(args)) or ["待整理"]
+        self.censor(" ".join(labels))
         images, errors = await self.media.load(event)
         if not images:
             if errors:
@@ -754,20 +974,24 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 return
             raise ValueError("没找到图片，请把图片和「收集 标签」一起发送")
         review = bool(self.config.get("review_mode", False)) and not self.admin(event)
-        added = merged = inherited = similar = 0
+        added = merged = inherited = similar = blocked = 0
         untagged = all(t in INBOX_TAGS for t in labels)
         async with self.mutation:
             fresh = []
             for data in images:
-                item, duplicate = await asyncio.to_thread(
-                    self.library.add,
-                    data,
-                    labels,
-                    self.owner(event),
-                    self.scope(event),
-                    True,
-                    review,
-                )
+                try:
+                    item, duplicate = await asyncio.to_thread(
+                        self.library.add,
+                        data,
+                        labels,
+                        self.owner(event),
+                        self.scope(event),
+                        True,
+                        review,
+                    )
+                except BlockedError:
+                    blocked += 1
+                    continue
                 merged += duplicate
                 added += not duplicate
                 if not duplicate and not review:
@@ -788,6 +1012,10 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 else:
                     similar += 1
         self.pending.pop(self.user_key(event), None)
+        await self.remember_member(event)
+        if blocked and not added and not merged:
+            subject = "这张图" if blocked == 1 else "这些图"
+            raise ValueError(f"🚫 {subject}已被管理员拉黑，不能收录")
         if review:
             lines = [
                 f"📥 收到了：{added} 张已提交，管理员审核通过后就能搜到"
@@ -816,6 +1044,8 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 lines.insert(1, f"标签：{joined(labels)}")
         if errors:
             lines.append(f"⚠️ 有 {len(errors)} 项没读到：{reasons(errors)}")
+        if blocked:
+            lines.append(f"🚫 有 {blocked} 张已被管理员拉黑，没有收录")
         if not review and not untagged:
             lines.append(f"发送「搜图 {labels[0]}」就能找到")
         elif not review and untagged and inherited < added:
@@ -834,7 +1064,9 @@ class MemeHarborPlugin(Star, GalleryAPI):
         lines.append("发送「标签列表」看看全部标签")
         return "\n".join(lines)
 
-    async def show_page(self, event, query="", page=1, deleted=False, ids=None):
+    async def show_page(
+        self, event, query="", page=1, deleted=False, ids=None, title=None
+    ):
         partial = bool(self.config.get("partial_match", True))
         sort = "best" if query and ids is None else "new"
         if deleted and not self.admin(event):
@@ -894,19 +1126,21 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 render_preview,
                 self.library,
                 selection,
-                "回收站" if deleted else query,
+                "回收站" if deleted else (title or query),
                 page,
                 pages,
                 len(items),
             )
-        if deleted:
-            title = "图片回收站"
+        if title:
+            heading = title
+        elif deleted:
+            heading = "图片回收站"
         elif query.startswith("AI："):
-            title = f"AI 找图「{query[3:]}」"
+            heading = f"AI 找图「{query[3:]}」"
         elif query:
-            title = f"搜图「{query}」"
+            heading = f"搜图「{query}」"
         else:
-            title = "全部图片"
+            heading = "全部图片"
         hint = (
             "发送「恢复图片 编号」可以恢复"
             if deleted
@@ -918,7 +1152,7 @@ class MemeHarborPlugin(Star, GalleryAPI):
             event.chain_result(
                 [
                     Plain(
-                        f"{title} · 第 {page}/{pages} 页 · 共 {len(items)} 张\n{hint}"
+                        f"{heading} · 第 {page}/{pages} 页 · 共 {len(items)} 张\n{hint}"
                     ),
                     Image.fromFileSystem(str(path)),
                 ]
@@ -932,6 +1166,7 @@ class MemeHarborPlugin(Star, GalleryAPI):
                 "page": page,
                 "deleted": deleted,
                 "ids": ids,
+                "title": title,
                 "selection": [i["id"] for i in selection],
                 "expires": time.monotonic() + 600,
             },
@@ -954,6 +1189,9 @@ class MemeHarborPlugin(Star, GalleryAPI):
         the library chooses, avoiding what this chat got recently.
         """
         count = min(count, self.number("max_send_count", 3, 1, 3), len(items))
+        if self.blocked_words():
+            items = [i for i in items if not self.censored(i)]
+            count = min(count, len(items))
         if not items or count < 1:
             raise ValueError("没有可以发送的图片")
         async with self.send_lock:
@@ -985,7 +1223,7 @@ class MemeHarborPlugin(Star, GalleryAPI):
                         self.library.sendable, current, limit
                     )
                 except (OSError, ValueError):
-                    path = self.library.path(current)
+                    path = await asyncio.to_thread(self.library.path, current)
                 paths.append(str(path))
             if len(paths) > 1 and self.config.get("merge_images", True):
                 # One message for several pictures saves platform reply quota.
@@ -1004,7 +1242,12 @@ class MemeHarborPlugin(Star, GalleryAPI):
                     await event.send(event.chain_result([Image.fromFileSystem(path)]))
             for item in selected:
                 await asyncio.to_thread(
-                    self.library.record_send, scope, item, kind, query
+                    self.library.record_send,
+                    scope,
+                    item,
+                    kind,
+                    query,
+                    self.owner(event),
                 )
                 await asyncio.to_thread(self.library.mark_sent, item["id"])
             self.remember(self.cooldowns, key, time.monotonic())
@@ -1022,7 +1265,8 @@ class MemeHarborPlugin(Star, GalleryAPI):
                     "expires": time.monotonic() + 120,
                 }
             self.remember(self.sessions, scope, session)
-            return selected
+        await self.remember_member(event)
+        return selected
 
     async def chat_logged(self, event, action, summary, ids, change):
         """Run a chat edit and record it so 撤销修改 or the web page can undo it."""
@@ -1094,7 +1338,12 @@ class MemeHarborPlugin(Star, GalleryAPI):
             else:
                 page = state["page"] + (1 if command == "下一页" else -1)
             await self.show_page(
-                event, state["query"], page, state["deleted"], state["ids"]
+                event,
+                state["query"],
+                page,
+                state["deleted"],
+                state["ids"],
+                state.get("title"),
             )
         elif command == "发图":
             if not args:
@@ -1143,19 +1392,29 @@ class MemeHarborPlugin(Star, GalleryAPI):
             counts = await asyncio.to_thread(
                 self.library.tag_counts, self.visible(event)
             )
+            counts = {t: n for t, n in counts.items() if not self.censored_text(t)}
             if not counts:
                 await self.say(event, "图库里还没有标签")
                 return
             page = int(args or "1")
-            tags = list(counts.items())
+            dimensions = await asyncio.to_thread(self.library.dimensions)
+            order = {name: index for index, name in enumerate(DIMENSIONS)}
+            # Grouped by dimension (角色, 情绪 ...), unsorted tags last.
+            tags = sorted(
+                counts.items(),
+                key=lambda e: order.get(dimensions.get(e[0]), len(order)),
+            )
             pages = max(1, math.ceil(len(tags) / 30))
             if not 1 <= page <= pages:
                 raise ValueError(f"标签页码要在 1～{pages} 之间")
-            lines = [
-                f"标签一览 · 第 {page}/{pages} 页 · 共 {len(tags)} 个",
-                " · ".join(
-                    f"{tag} {n}" for tag, n in tags[(page - 1) * 30 : page * 30]
-                ),
+            groups = {}
+            for tag, n in tags[(page - 1) * 30 : page * 30]:
+                name = dimensions.get(tag, "其他" if dimensions else "")
+                groups.setdefault(name, []).append(f"{tag} {n}")
+            lines = [f"标签一览 · 第 {page}/{pages} 页 · 共 {len(tags)} 个"]
+            lines += [
+                (f"【{name}】" if name else "") + " · ".join(words)
+                for name, words in groups.items()
             ]
             if page < pages:
                 lines.append(f"发送「标签列表 {page + 1}」看下一页")
@@ -1286,6 +1545,145 @@ class MemeHarborPlugin(Star, GalleryAPI):
                     "AI 没找到匹配的图片。可以先用「识图 编号」补充描述，或直接搜图；AI 每次只看最近 200 张"
                 )
             await self.show_page(event, "AI：" + args, ids=ids)
+        elif command == "配字":
+            await self.caption_command(event, args)
+        elif command == "入典":
+            await self.quote_command(event, args)
+        elif command == "改图":
+            await self.edit_command(event, args)
+        elif command in {"收藏图片", "取消收藏"}:
+            if not args and command == "收藏图片" and self.media.has_media(event):
+                await self.favorite_picture(event)
+                return
+            if not args.lstrip("#").isdigit():
+                raise ValueError(f"用法：{command} 12")
+            item = await self.fetch(event, args)
+            if command == "收藏图片":
+                await asyncio.to_thread(
+                    self.library.favorite, self.owner(event), [item["id"]]
+                )
+                await self.say(event, f"⭐ 收藏好了（#{item['id']}）")
+            else:
+                removed = await asyncio.to_thread(
+                    self.library.unfavorite, self.owner(event), [item["id"]]
+                )
+                await self.say(
+                    event,
+                    f"已取消收藏 #{item['id']}" if removed else "这张不在你的收藏里",
+                )
+        elif command == "我的收藏":
+            await self.show_favorites(event, args)
+        elif command == "猜图":
+            await self.start_game(event, args)
+        elif command == "补标签":
+            await self.add_game_tags(event, args)
+        elif command in {"斗图月报", "斗图年报"}:
+            await self.report_command(event, command == "斗图年报")
+        elif command == "图包列表":
+            packs = [
+                p
+                for p in await asyncio.to_thread(self.library.packs)
+                if p["count"] and not self.censored_text(p["name"])
+            ]
+            if not packs:
+                raise ValueError("还没有图包，可以在网页图库的「图包」里创建")
+            lines = [f"图包 {len(packs)} 个"]
+            for pack in packs[:30]:
+                line = f"{pack['name']}（{pack['count']} 张）"
+                if pack["description"]:
+                    line += f"：{pack['description'][:30]}"
+                lines.append(line)
+            lines.append(
+                f"发「图包 {packs[0]['name']}」浏览，或「搜图 @{packs[0]['name']} 关键词」在包里找"
+            )
+            await self.say(event, "\n".join(lines))
+        elif command == "图包":
+            name = args.lstrip("@").strip()
+            if not name:
+                raise ValueError("用法：图包 猫猫包，发「图包列表」看看有哪些")
+            pack = await asyncio.to_thread(self.library.pack, name)
+            await self.show_page(
+                event, "@" + pack["name"], title=f"图包「{pack['name']}」"
+            )
+        elif command == "搜台词":
+            if not args or len(args) > 60:
+                raise ValueError("用法：搜台词 我不理解（按图里的文字找，最多 60 字）")
+            found = await asyncio.to_thread(
+                self.library.search_text, args, self.visible(event)
+            )
+            await self.log_search(event, args, len(found), "text")
+            if not found:
+                raise ValueError(
+                    f"没有图里写着「{args}」。图里的文字要先经过 AI 识图才能搜到"
+                )
+            await self.show_page(
+                event, ids=[i["id"] for i in found], title=f"台词「{args}」"
+            )
+        elif command == "拉黑图片":
+            if not self.admin(event):
+                raise ValueError("拉黑图片需要 AstrBot 管理员权限")
+            ids = [w.lstrip("#") for w in args.split()]
+            if not ids or not all(i.isdigit() for i in ids):
+                raise ValueError(
+                    "用法：拉黑图片 12，拉黑后这张图和它的近似图都不会再被收录"
+                )
+            async with self.mutation:
+                items = [await self.fetch(event, i, True) for i in ids[:20]]
+                targets = [i["id"] for i in items]
+                await self.chat_logged(
+                    event,
+                    "block",
+                    "拉黑图片 " + "、".join(f"#{i}" for i in targets),
+                    targets,
+                    lambda: self.library.block(targets, "群聊拉黑"),
+                )
+            await self.say(
+                event,
+                f"🚫 已拉黑 {len(targets)} 张，图片移入回收站，以后有人再发也不会被收录",
+            )
+        elif command in {"共享图片", "取消共享"}:
+            if not self.admin(event):
+                raise ValueError("共享图片需要 AstrBot 管理员权限")
+            ids = [w.lstrip("#") for w in args.split()]
+            if not ids or not all(i.isdigit() for i in ids):
+                raise ValueError(f"用法：{command} 12")
+            share = command == "共享图片"
+            async with self.mutation:
+                items = [await asyncio.to_thread(self.library.get, i) for i in ids[:50]]
+                targets = [i["id"] for i in items]
+                await self.chat_logged(
+                    event,
+                    "share",
+                    f"{'共享' if share else '取消共享'} {len(targets)} 张图片",
+                    targets,
+                    lambda: self.library.set_shared(targets, share),
+                )
+            message = (
+                f"已共享 {len(targets)} 张，每个群都能搜到"
+                if share
+                else f"已取消共享 {len(targets)} 张"
+            )
+            if self.config.get("library_scope", "shared") != "group":
+                message += "（当前所有群共用图库，分群后才有区别）"
+            await self.say(event, message)
+        elif command == "怼":
+            if not args:
+                if self.media.has_media(event):
+                    await self.reply_with_image(event, explicit=True, counter=True)
+                    return
+                raise ValueError(
+                    "用法：怼 嘲讽（回一张对线图），或引用一张表情发「怼」"
+                )
+            tag = self.trigger_target(args.split()[0])
+            answers = await asyncio.to_thread(self.library.counter_tags, [tag])
+            items = await self.counter_pictures(event, answers)
+            if not items:
+                raise ValueError(
+                    f"「{tag}」还没有设置对线标签，或者对线标签下还没有图。可以在网页图库的「标签」里设置"
+                )
+            await self.send_images(
+                event, items, 1, kind="counter", query=" ".join(answers)
+            )
         else:
             await self.say(event, HELP)
 
@@ -1330,26 +1728,3 @@ class MemeHarborPlugin(Star, GalleryAPI):
             raise ValueError(
                 "AI 请求失败或格式不对；请确认模型可用，识图需要支持视觉的模型。普通搜图不受影响"
             ) from exc
-
-    async def describe_image(self, item, scope=""):
-        result = await self.ai_json(
-            '请描述这张用于群聊的表情图片，识别可见文字，并建议最多6个简短中文标签。仅返回 {"caption":"描述", "ocr":"文字", "tags":["标签"]}。',
-            scope,
-            self.library.path(item),
-        )
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("tags"), list)
-            or not isinstance(result.get("caption"), str)
-            or not isinstance(result.get("ocr"), str)
-        ):
-            raise ValueError("AI 结果格式不对，图库没有改动")
-        result["tags"] = [
-            t for t in tags_from(result["tags"][:6]) if t not in INBOX_TAGS
-        ]
-        async with self.mutation:
-            await asyncio.to_thread(self.library.get, item["id"])
-            await asyncio.to_thread(
-                self.library.annotate, item["id"], result["caption"], result["ocr"]
-            )
-        return result

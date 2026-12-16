@@ -186,7 +186,59 @@
     "description": "群友发表情时也接梗",
     "type": "bool",
     "default": true,
-    "hint": "按图库里同类图片的标签挑一张回过去，不会发回同一张图。"
+    "hint": "按图库里同类图片的标签挑一张回过去，不会发回同一张图。给标签设置了「对线」回击标签时，优先用回击标签的图。"
+  },
+  "banter_mood": {
+    "description": "接梗时看群里的气氛",
+    "type": "bool",
+    "default": true,
+    "hint": "群友在复读、连发问号、一起笑、一起震惊或夸人时，用「复读」「问号」「笑死」「震惊」「厉害」「晚安」这类标签的图接上，概率是接梗概率的两倍。图库里没有这些标签就不会触发。"
+  },
+  "llm_meme": {
+    "description": "AI 配图：聊天时让 AI 自己发表情包",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，在下面选中的群里，机器人用 AstrBot 的对话模型回复时可以调用 send_meme 工具，从图库挑一张表情包配合回复。需要对话模型支持函数调用，并在 AstrBot 中启用工具调用。"
+  },
+  "llm_meme_groups": {
+    "description": "AI 配图的群",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "_special": "umo",
+    "hint": "留空表示所有群。私聊不会配图。"
+  },
+  "llm_meme_cooldown": {
+    "description": "AI 配图冷却（秒）",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    "hint": "同一个群两次 AI 配图的最短间隔。冷却中 AI 会只用文字回复。"
+  },
+  "persona_packs": {
+    "description": "人格专属图包",
+    "type": "list",
+    "default": [],
+    "hint": "给 AstrBot 的人格指定一个图包，这个人格回复时，AI 配图只从这个图包里挑。图包在网页图库的「图包」里创建。没有配置的人格使用整个图库。",
+    "items": {
+      "type": "object",
+      "items": {
+        "persona": {
+          "type": "string",
+          "description": "人格 ID"
+        },
+        "pack": {
+          "type": "string",
+          "description": "图包名"
+        }
+      }
+    }
   },
   "library_scope": {
     "description": "图库范围",
@@ -314,6 +366,15 @@
     "default": [],
     "_special": "sender_id"
   },
+  "blocked_words": {
+    "description": "屏蔽词",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "标签、描述或图中文字含有这些词的图不会在群里被搜到或发出，收图、配字和入典也不接受含这些词的内容。网页图库里仍然可以看到和整理。"
+  },
   "auto_backup_days": {
     "description": "自动备份间隔（天）",
     "type": "int",
@@ -339,7 +400,7 @@
     "description": "开启 AI 识图和 AI 搜图",
     "type": "bool",
     "default": false,
-    "hint": "只在主动使用「识图」「AI搜图」时调用模型，可能产生费用；识图会把所选图片发给模型。其他功能都不依赖 AI。"
+    "hint": "在使用「识图」「AI搜图」、网页里的 AI 功能或开启下面的后台识图时调用模型，可能产生费用；识图会把图片发给模型。其他功能都不依赖 AI。AI 配图使用对话模型，不受这一项控制。"
   },
   "ai_provider_id": {
     "description": "AI 使用的模型",
@@ -352,5 +413,57 @@
     "description": "群聊中只有管理员能用 AI",
     "type": "bool",
     "default": true
+  },
+  "ai_batch": {
+    "description": "后台识图",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，后台每 5 分钟挑几张还没识别的图交给上面选择的模型，保存描述、图中文字和建议标签，之后就能用「搜台词」和描述找到它们。待整理的图优先。需要先开启 AI 并选择支持视觉的模型。"
+  },
+  "ai_batch_per_hour": {
+    "description": "后台识图每小时最多几张",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 1,
+      "max": 300,
+      "step": 1
+    },
+    "hint": "按模型价格和速率限制调整。连续失败 3 张时，本轮会先停下。"
+  },
+  "ai_safety": {
+    "description": "识图时检查是否适合群聊",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，识图时 AI 认为不适合群聊的图会移到「待审核」，管理员确认后才能再发出。可以在网页的操作记录里撤销。"
+  },
+  "report_auto": {
+    "description": "每月自动发斗图月报",
+    "type": "bool",
+    "default": false,
+    "hint": "每月 1 号上午 10 点后，把上个月的斗图月报发到下面选中的群。只发到机器人记录过的群，QQ 官方机器人不支持主动发消息，收不到。群里随时可以发「斗图月报」查看本月的。"
+  },
+  "report_groups": {
+    "description": "接收月报的群",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "_special": "umo",
+    "hint": "留空表示所有用过本插件的群。"
+  },
+  "remote_url": {
+    "description": "使用另一个实例的图库（填写对方面板地址）",
+    "type": "string",
+    "default": "",
+    "hint": "填写主实例 AstrBot 管理面板的地址，例如 http://192.168.1.5:6185 或 https://bot.example.com。填写并重载插件后，本实例的搜图、斗图、收图和改标签都使用对方的图库，本机图库保留不动，清空即可切回。图库目录每分钟同步一次，原图在第一次发送时下载。对方也需要安装表情港湾 2.2.0 或更新版本。此时本实例的网页图库不可用，请到对方的网页图库整理。"
+  },
+  "remote_api_key": {
+    "description": "主实例的 API Key",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "由主实例管理员在对方 AstrBot 后台的「设置 → OpenAPI」中创建，权限范围勾选 plugin。这个 Key 也能管理对方的插件，请只在互相信任的实例之间使用。"
   }
 }
